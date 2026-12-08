@@ -524,8 +524,7 @@ class BadImageSelectionGUI:
         self.max_image_number = max(all_run_numbers)
         self.min_image_number = min(all_run_numbers) - 1
 
-        # Give the controls their own left-hand column, keeping the full figure
-        # height available to the 2×2 plot grid.
+        # Keep the controls on the left and give each shot metric its own scale.
         self.fig = plt.figure(figsize=(20, 10))
         grid = self.fig.add_gridspec(
             2,
@@ -538,13 +537,14 @@ class BadImageSelectionGUI:
             wspace=0.28,
             hspace=0.42,
         )
-        self.axes = [
-            self.fig.add_subplot(grid[0, 1]),
-            self.fig.add_subplot(grid[0, 2]),
-            self.fig.add_subplot(grid[1, 1]),
-            self.fig.add_subplot(grid[1, 2]),
-        ]
-        self.ax_profiles, self.ax_linear_nk, self.ax_n, self.ax_energy = self.axes
+        self.ax_profiles = self.fig.add_subplot(grid[0, 1])
+        self.ax_linear_nk = self.fig.add_subplot(grid[0, 2])
+        shot_grid = grid[1, 1:].subgridspec(1, 3, wspace=0.38)
+        self.shot_axes = {
+            field: self.fig.add_subplot(shot_grid[0, index])
+            for index, field in enumerate(("N", "CtrX", "CtrY"))
+        }
+        self.axes = [self.ax_profiles, self.ax_linear_nk, *self.shot_axes.values()]
 
         controls = grid[:, 0].get_position(self.fig)
         control_left, control_bottom = controls.x0, controls.y0
@@ -696,35 +696,21 @@ class BadImageSelectionGUI:
         ) | self._cutoff_blanks()
 
     def _calc_sigma_blanks(self, group: ParameterGroup, low_sigma: float, high_sigma: float) -> set[int]:
-        n_values: List[float] = []
-        e_values: List[float] = []
-        # Known exclusions must not bias either statistic. Automatic outliers
+        # Known exclusions must not bias the atom-number statistics. Automatic outliers
         # remain in this population so recalculation is a single sigma pass,
         # rather than progressively clipping more shots on every GUI action.
         run_numbers = [inum for inum in group.run_numbers
                        if inum not in self.manual_blanks and inum <= self.max_image_number]
         if len(run_numbers) < 2:
             return set()
-        for inum in run_numbers:
-            calc = self.image_processing[inum]["calc"]
-            n_values.append(float(calc["N"]))
-            e_values.append(float(calc["Energy"]))
-
-        n_arr = np.array(n_values, dtype=float)
-        e_arr = np.array(e_values, dtype=float)
-
-        blanks = set()
-        for values in (n_arr, e_arr):
-            mean = float(np.mean(values))
-            std = float(np.std(values, ddof=1)) if len(values) > 1 else 0.0
-            if std <= 0:
-                continue
-            lower = mean - low_sigma * std
-            upper = mean + high_sigma * std
-            for idx, value in enumerate(values):
-                if value < lower or value > upper:
-                    blanks.add(run_numbers[idx])
-        return blanks
+        values = np.array([self.image_processing[inum]["calc"]["N"] for inum in run_numbers], dtype=float)
+        mean = float(np.mean(values))
+        std = float(np.std(values, ddof=1))
+        if std <= 0:
+            return set()
+        lower = mean - low_sigma * std
+        upper = mean + high_sigma * std
+        return {inum for inum, value in zip(run_numbers, values) if value < lower or value > upper}
 
     def _recalculate_sigma_blanks(self) -> None:
         low_sigma, high_sigma = self.sigma_thresholds
@@ -754,14 +740,11 @@ class BadImageSelectionGUI:
         self.ax_linear_nk.set_xscale("log")
         self.ax_linear_nk.set_yscale("linear")
 
-        self.ax_n.set_title("Atom number N")
         shot_axis_label = "Combined shot ID" if hasattr(self.image_processing, "sources") else "Image number"
-        self.ax_n.set_xlabel(shot_axis_label)
-        self.ax_n.set_ylabel("N")
-
-        self.ax_energy.set_title("Energy")
-        self.ax_energy.set_xlabel(shot_axis_label)
-        self.ax_energy.set_ylabel("Energy")
+        for field, axis in self.shot_axes.items():
+            axis.set_title("Atom number N" if field == "N" else field)
+            axis.set_xlabel(shot_axis_label)
+            axis.set_ylabel(field)
         if hasattr(self.image_processing, "sources"):
             def source_coordinate(x, y):
                 shot_id = int(round(x))
@@ -770,13 +753,12 @@ class BadImageSelectionGUI:
                     return f"shot ID={x:.1f}, y={y:.4g}"
                 return f"shot {shot_id}: {source['run']}, image {source['image_number']} | y={y:.4g}"
 
-            self.ax_n.format_coord = source_coordinate
-            self.ax_energy.format_coord = source_coordinate
+            for axis in self.shot_axes.values():
+                axis.format_coord = source_coordinate
 
         cmap = plt.cm.get_cmap("tab20", max(1, len(group.run_numbers)))
-        n_values = []
-        e_values = []
-        x_values = []
+        shot_values = {field: [] for field in self.shot_axes}
+        x_values = group.run_numbers
 
         for idx, inum in enumerate(group.run_numbers):
             color = cmap(idx)
@@ -784,13 +766,6 @@ class BadImageSelectionGUI:
             k_vals = _ensure_numeric_array(data["k"]) 
             nk_vals = _ensure_numeric_array(data["nk"]) 
             calc = data["calc"]
-            n_value = float(calc["N"])
-            e_value = float(calc["Energy"])
-
-            x_values.append(inum)
-            n_values.append(n_value)
-            e_values.append(e_value)
-
             valid_log = np.isfinite(k_vals) & np.isfinite(nk_vals) & (k_vals > 0) & (nk_vals > 0)
             valid_linear = np.isfinite(k_vals) & np.isfinite(nk_vals) & (k_vals > 0)
             alpha = 0.2 if inum in group_blanks else 0.9
@@ -808,15 +783,21 @@ class BadImageSelectionGUI:
                 alpha=alpha,
                 picker=5,
             )
-            n_point = self.ax_n.scatter([inum], [n_value], color=[color], alpha=alpha, picker=True, s=45)
-            e_point = self.ax_energy.scatter([inum], [e_value], color=[color], alpha=alpha, picker=True, s=45)
             self.artist_to_inum[profile_line] = inum
             self.artist_to_inum[linear_profile_line] = inum
-            self.artist_to_inum[n_point] = inum
-            self.artist_to_inum[e_point] = inum
+            for field, axis in self.shot_axes.items():
+                try:
+                    value = float(calc[field])
+                except (KeyError, ValueError):
+                    # Older ds exports can omit the centre columns.
+                    value = np.nan
+                shot_values[field].append(value)
+                if np.isfinite(value):
+                    point = axis.scatter([inum], [value], color=[color], alpha=alpha, picker=True, s=45)
+                    self.artist_to_inum[point] = inum
 
-        self.ax_n.plot(x_values, n_values, color="0.6", alpha=0.4)
-        self.ax_energy.plot(x_values, e_values, color="0.6", alpha=0.4)
+        for field, axis in self.shot_axes.items():
+            axis.plot(x_values, shot_values[field], color="0.6", alpha=0.4)
         sources = getattr(self.image_processing, "sources", {})
         source_ids = sorted(int(shot_id) for shot_id in sources)
         for left_id, right_id in zip(source_ids, source_ids[1:]):
@@ -826,7 +807,7 @@ class BadImageSelectionGUI:
             # only a few of the shots on either side of it.
             boundary = (left_id + right_id) / 2
             if x_values and min(x_values) < boundary < max(x_values):
-                for axis in (self.ax_n, self.ax_energy):
+                for axis in self.shot_axes.values():
                     axis.axvline(
                         boundary, color="0.5", alpha=0.3,
                         linewidth=0.8, linestyle="--", zorder=0,

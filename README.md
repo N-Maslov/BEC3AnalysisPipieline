@@ -149,7 +149,7 @@ Missing ds columns in one run contribute no values to that column's statistics.
 In `runs` mode, shots receive consecutive IDs starting at 1, ordered by the
 input run list and then original image number. This avoids collisions when
 different acquisitions reuse image numbers. The bad-image GUI and its cutoff
-use these combined IDs; hovering over the N/Energy axes shows the source run
+use these combined IDs; hovering over the `N`, `CtrX`, or `CtrY` axes shows the source run
 and original image number in the coordinate readout. `shot_sources.json` maps
 every ID back to its run, directory, suffix and original image number; averaged
 profile manifests also record their contributing sources. Names are optional
@@ -299,7 +299,7 @@ The acquisition schedule is preserved; blanking does not shift parameter assignm
 Selections apply immediately when computing averages and are preselected in the
 bad-image GUI, where you can still change them. Known blanks (including manual
 selections and images beyond **Max image**) are excluded from the atom-number
-and energy mean/standard-deviation calculations used for automatic filtering.
+mean and standard deviation used for automatic filtering.
 These statistics update when you change the exclusions. Automatic outliers are
 not repeatedly removed from the statistics; filtering remains a single sigma pass.
 With fewer than two eligible shots in a group, no automatic exclusions are made.
@@ -353,7 +353,9 @@ saving and ends the current Python run before the next stage starts.
 ### Bad-image filtering
 
 - **Lower σ** / **Upper σ** set the automatic outlier thresholds for atom
-  number and energy. **Max image** excludes every later image.
+  number. **Max image** excludes every later image.
+- `CtrX` and `CtrY` from the ds file have separate plots. Click a point on either
+  plot to manually toggle that image's inclusion.
 - The **Momentum plot ranges** fields affect only the view. Enter limits and
   choose **Apply ranges**, or use **Reset ranges** for automatic axes.
 - Click a trace or point to toggle that image's inclusion. **Unblank group**

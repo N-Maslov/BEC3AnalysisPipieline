@@ -127,21 +127,20 @@ class ImageProcessing:
             filepath_nk = f"{self.directory}/nk2d_{self.suffix}.txt"
         filepath_ds = f"{self.directory}/ds_{self.suffix}.txt"
 
-        # k3d/nk3d files are large CSV-like files where the first line is the
-        # column names (e.g. i591,i592,...) and subsequent lines contain
-        # one k (or nk) value per column. numpy.genfromtxt struggles on some
-        # of these files (mixed types/encodings), so parse them robustly here.
+        # Momentum exports use comma- or tab-separated shot columns.
+        # Parse each cell directly to handle mixed types and encodings.
         def _read_matrix_file(path: str) -> Dict[str, np.ndarray]:
             with open(path, "r", encoding="utf-8", errors="surrogateescape") as f:
-                header = f.readline().strip()
-                if not header:
+                header = f.readline().rstrip("\r\n")
+                if not header.strip():
                     raise ValueError(f"Empty header in {path}")
-                fields = header.split(",")
+                delimiter = "\t" if "\t" in header else ","
+                fields = [name.strip() for name in header.split(delimiter)]
                 ncols = len(fields)
                 cols: List[List[float]] = [[] for _ in range(ncols)]
 
                 for line in f:
-                    parts = line.strip().split(",")
+                    parts = line.rstrip("\r\n").split(delimiter)
                     if len(parts) != ncols:
                         # If line length mismatch, try to pad/truncate to ncols
                         if len(parts) < ncols:
