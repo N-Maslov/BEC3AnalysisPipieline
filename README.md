@@ -345,10 +345,10 @@ combinations not present in the current dataset are skipped.
 ## Interactive GUI controls
 
 All three review windows support **Save and close**, which writes that stage's
-JSON result and continues the pipeline; closing the window normally does the
-same. **Exit without saving** continues the pipeline with the current choices
-held in memory, without writing a JSON file. **Stop pipeline** closes without
-saving and ends the current Python run before the next stage starts.
+JSON result and continues the pipeline. Closing the window normally does the
+same. **Stop pipeline** closes without saving and ends the current Python run
+before the next stage starts. In the plot range controls, set either endpoint
+while leaving the other on **auto**.
 
 ### Bad-image filtering
 
@@ -359,8 +359,7 @@ saving and ends the current Python run before the next stage starts.
 - The **Momentum plot ranges** fields affect only the view. Enter limits and
   choose **Apply ranges**, or use **Reset ranges** for automatic axes.
 - Click a trace or point to toggle that image's inclusion. **Unblank group**
-  removes manual decisions for the displayed group; **Reset all** restores the
-  initial filtering settings.
+  removes manual decisions for the displayed group.
 - **Previous** / **Next** switch groups. **Load JSON** imports a saved
   `blanks.json` for inspection or reuse.
 

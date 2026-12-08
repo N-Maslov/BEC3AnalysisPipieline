@@ -3,19 +3,266 @@ import json
 import re
 import subprocess
 import sys
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor, wait
+from copy import copy
 from dataclasses import dataclass, replace
 from math import ceil, sqrt
 from numbers import Integral
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple, Union
+from threading import current_thread, main_thread
+from time import monotonic
+from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Sequence, Tuple, TypeVar, Union
 
+import matplotlib as mpl
 import matplotlib.pyplot as plt
 import numpy as np
+from matplotlib.backend_bases import MouseButton
+from matplotlib.legend_handler import HandlerTuple
 from matplotlib.lines import Line2D
+from matplotlib.patches import Rectangle
+from matplotlib.ticker import MaxNLocator
 from matplotlib.widgets import Button, Slider, TextBox, CheckButtons, RangeSlider
 
 from imageProcessing import ImageProcessing
 from runParameters import RunParameters
+
+
+_GUI_THEME = {
+    "font.family": "serif",
+    "font.serif": ["STIXGeneral", "DejaVu Serif"],
+    "mathtext.fontset": "stix",
+    "font.size": 11,
+    "figure.facecolor": "#f4f6fa",
+    "axes.facecolor": "white",
+    "axes.edgecolor": "#c5cfdd",
+    "axes.labelcolor": "#233249",
+    "axes.spines.top": False,
+    "axes.spines.right": False,
+    "text.color": "#233249",
+    "xtick.color": "#45546b",
+    "ytick.color": "#45546b",
+    "axes.formatter.use_mathtext": True,
+}
+_K_LABEL = r"$k\; (\mu\mathrm{m}^{-1})$"
+_NK_LABEL = r"$n_k\; (\mu\mathrm{m}^{3})$"
+_K2NK_LABEL = r"$k^2 n_k\; (\mu\mathrm{m})$"
+_SEQUENCE_COLORS = mpl.colors.LinearSegmentedColormap.from_list(
+    "acquisition_order",
+    ("#603d91", "#2357a8", "#007f95", "#008454", "#a77400", "#c45024", "#a52443"),
+)
+_DETUNING_COLORS = (
+    "#1764a3", "#c85a00", "#00765f", "#a13f88", "#786100", "#3f3b82",
+)
+_ACCENT = "#2354a0"
+_EXCLUDED = "#8995a5"
+_SLIDER_STYLE = {
+    "color": _ACCENT,
+    "track_color": "#d9e2ee",
+    "handle_style": {"facecolor": "white", "edgecolor": _ACCENT, "size": 10},
+}
+
+
+def _style_plot(ax: Any) -> None:
+    ax.set_axisbelow(True)
+    ax.grid(visible=True, color="#e6ebf2", linewidth=0.7)
+
+
+def _button(ax: Any, label: str, *, primary: bool = False) -> Button:
+    color, hover = (_ACCENT, "#1a437f") if primary else ("#e6edf6", "#d3e1f3")
+    button = Button(ax, label, color=color, hovercolor=hover)
+    button.label.set_fontsize(10)
+    if primary:
+        button.label.set_color("white")
+    return button
+
+
+def _text_box(ax: Any, label: str, initial: str = "") -> TextBox:
+    widget = _AutoRangeBox if initial == "auto" else TextBox
+    return widget(ax, label, initial=initial, color="white", hovercolor="#edf4ff")
+
+
+class _AutoRangeBox(TextBox):
+    def begin_typing(self) -> None:
+        if self.text.strip().lower() == "auto":
+            self.text_disp.set_text("")
+        super().begin_typing()
+
+    def stop_typing(self) -> None:
+        if self.capturekeystrokes and not self.text.strip():
+            self.text_disp.set_text("auto")
+        super().stop_typing()
+
+
+def _sequence_color(index: int, count: int) -> Any:
+    return _SEQUENCE_COLORS(index / (count - 1) if count > 1 else 0.5)
+
+
+_PlotLimits = Optional[Tuple[Optional[float], Optional[float]]]
+
+
+def _read_plot_limits(minimum: TextBox, maximum: TextBox, label: str, *, positive: bool) -> _PlotLimits:
+    values = (minimum.text.strip().lower(), maximum.text.strip().lower())
+    try:
+        low, high = (None if value in ("", "auto") else float(value) for value in values)
+    except ValueError as exc:
+        raise ValueError(f"{label} limits must be numeric or auto.") from exc
+    for value in (low, high):
+        if value is not None and (not np.isfinite(value) or (positive and value <= 0)):
+            requirement = "finite and positive" if positive else "finite"
+            raise ValueError(f"{label} limits must be {requirement}.")
+    if low is not None and high is not None and low >= high:
+        raise ValueError(f"{label} maximum must be greater than its minimum.")
+    return None if low is None and high is None else (low, high)
+
+
+def _resolve_plot_limits(
+    axis: Any, limits: _PlotLimits, automatic: Optional[Tuple[float, float]] = None,
+) -> Optional[Tuple[float, float]]:
+    if limits is None:
+        return automatic
+    low, high = limits
+    auto_low, auto_high = axis.get_view_interval() if automatic is None else automatic
+    if low is None:
+        if auto_low >= high:
+            auto_low, _ = axis.get_major_locator().nonsingular(high, high)
+        return auto_low, high
+    if high is None:
+        if auto_high <= low:
+            _, auto_high = axis.get_major_locator().nonsingular(low, low)
+        return low, auto_high
+    return low, high
+
+
+def _format_k(value: float) -> str:
+    """Use three decimal places, with a readable fallback below the display scale."""
+    return f"{value:.3f}" if value == 0 or abs(value) >= 0.0005 else f"{value:.3g}"
+
+
+def _show_k(box: TextBox, value: float) -> None:
+    # TextBox.set_val() also renders an editing cursor and submits the text.
+    # Slider previews only need to update the displayed text.
+    box.text_disp.set_text(_format_k(value))
+
+
+class _SliderPreview:
+    """Batch drag events and always commit the last value on mouse release."""
+
+    def connect_preview(self, callback: Any) -> None:
+        self.drawon = False
+        self._preview_callback = callback
+        self._preview_pending = False
+        self._preview_timer = self.ax.figure.canvas.new_timer(interval=75)
+        self._preview_timer.single_shot = True
+        self._preview_timer.add_callback(self._flush_preview)
+        self.on_changed(self._queue_preview)
+
+    def _queue_preview(self, _: Any) -> None:
+        if not self.drag_active:
+            self._preview_callback(self.val)
+        elif not self._preview_pending:
+            self._preview_pending = True
+            self._preview_timer.start()
+
+    def _flush_preview(self) -> None:
+        if self._preview_pending:
+            self._preview_pending = False
+            self._preview_callback(self.val)
+
+    def _update(self, event: Any) -> None:
+        was_dragging = self.drag_active
+        if was_dragging and event.button is None and event.name in (
+            "motion_notify_event", "button_release_event",
+        ):
+            # Some backends omit the button on motion events after a grab.
+            event = copy(event)
+            event.button = MouseButton.LEFT
+        super()._update(event)
+        if was_dragging and not self.drag_active:
+            self._preview_timer.stop()
+            self._flush_preview()
+
+    def disconnect_events(self) -> None:
+        self._preview_timer.stop()
+        super().disconnect_events()
+
+
+class _PreviewSlider(_SliderPreview, Slider):
+    pass
+
+
+class _PreviewRangeSlider(_SliderPreview, RangeSlider):
+    pass
+
+
+_Progress = Callable[[str, int, int], None]
+_Item = TypeVar("_Item")
+_Result = TypeVar("_Result")
+
+
+def _ignore_progress(_message: str, _completed: int, _total: int) -> None:
+    pass
+
+
+def _progress_items(items: Sequence[_Item], report: _Progress, message: str) -> Iterator[_Item]:
+    total = len(items)
+    report(message, 0, total)
+    for count, item in enumerate(items, 1):
+        yield item
+        report(message, count, total)
+
+
+def _run_with_progress(
+    title: str, work: Callable[[_Progress], _Result], *, enabled: bool,
+) -> _Result:
+    if not enabled or current_thread() is not main_thread():
+        return work(_ignore_progress)
+
+    with mpl.rc_context({**_GUI_THEME, "toolbar": "None"}):
+        fig = plt.figure(figsize=(5.4, 1.65))
+    canvas = fig.canvas
+    if canvas.required_interactive_framework is None:
+        plt.close(fig)
+        return work(_ignore_progress)
+
+    try:
+        canvas.manager.set_window_title(title)
+        heading = fig.text(.07, .72, title, fontsize=16, weight="bold")
+        detail = fig.text(.07, .47, "Starting…")
+        track = fig.add_axes([.07, .23, .86, .10])
+        track.set_axis_off()
+        track.add_patch(Rectangle((0, 0), 1, 1, facecolor="#d9e2ee", transform=track.transAxes))
+        bar = track.add_patch(Rectangle((0, 0), .2, 1, facecolor=_ACCENT, transform=track.transAxes))
+        for label in (heading, detail):
+            label.set_fontfamily(_GUI_THEME["font.serif"])
+            label.set_color(_GUI_THEME["text.color"])
+
+        updates = deque(maxlen=1)
+
+        def report(message: str, completed: int, total: int) -> None:
+            updates.append((message, completed, total))
+
+        message, completed, total = "Starting…", 0, 0
+        fig.show()
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            future = executor.submit(work, report)
+            while not future.done() and plt.fignum_exists(fig.number):
+                if updates:
+                    message, completed, total = updates.pop()
+                if total:
+                    bar.set_x(0)
+                    bar.set_width(completed / total)
+                    detail.set_text(f"{message} · {completed} / {total}")
+                else:
+                    bar.set_x(.8 * (1 - abs((monotonic() * 1.6) % 2 - 1)))
+                    bar.set_width(.2)
+                    detail.set_text(message)
+                canvas.draw_idle()
+                canvas.flush_events()
+                wait((future,), timeout=.06)
+            return future.result()
+    finally:
+        plt.close(fig)
 
 
 def _in_k_range(k: np.ndarray, low: float, high: float) -> np.ndarray:
@@ -492,6 +739,7 @@ def _mean_and_stderr(values: Sequence[Any]) -> Tuple[float, float]:
 
 
 class BadImageSelectionGUI:
+    @mpl.rc_context(_GUI_THEME)
     def __init__(
         self,
         image_processing: ImageProcessing,
@@ -503,7 +751,6 @@ class BadImageSelectionGUI:
         self.image_processing = image_processing
         self.groups = list(groups)
         self.output_dir = output_dir
-        self.save_on_close = True
         self.stop_pipeline = False
         self.excluded_from_final_group_keys = set(excluded_from_final_group_keys or ())
 
@@ -516,10 +763,14 @@ class BadImageSelectionGUI:
         self.sigma_thresholds: Tuple[float, float] = (3.0, 3.0)
         self.sigma_blanks_by_group: Dict[str, set[int]] = {group.key: set() for group in self.groups}
         self.artist_to_inum: Dict[Any, int] = {}
+        self._plotted_group = None
+        self._plotted_blanks: set[int] = set()
+        self._shot_colors: Dict[int, Any] = {}
+        self._last_pick_mouse_event = None
         self.final_status_text: Optional[Any] = None
-        self.k_range: Optional[Tuple[float, float]] = None
-        self.log_nk_y_range: Optional[Tuple[float, float]] = None
-        self.linear_nk_y_range: Optional[Tuple[float, float]] = None
+        self.k_range: _PlotLimits = None
+        self.log_nk_y_range: _PlotLimits = None
+        self.linear_nk_y_range: _PlotLimits = None
         all_run_numbers = [inum for group in self.groups for inum in group.run_numbers]
         self.max_image_number = max(all_run_numbers)
         self.min_image_number = min(all_run_numbers) - 1
@@ -539,6 +790,18 @@ class BadImageSelectionGUI:
         )
         self.ax_profiles = self.fig.add_subplot(grid[0, 1])
         self.ax_linear_nk = self.fig.add_subplot(grid[0, 2])
+        self.shot_colorbar = self.fig.colorbar(
+            mpl.cm.ScalarMappable(cmap=_SEQUENCE_COLORS),
+            cax=self.fig.add_axes([.68, .855, .28, .018]),
+            orientation="horizontal",
+        )
+        self.shot_colorbar.ax.set_title(
+            "Acquisition order · " + (
+                "Shot ID" if hasattr(self.image_processing, "sources") else "Image number"
+            ),
+            fontsize=10,
+        )
+        self.shot_colorbar.ax.tick_params(labelsize=9)
         shot_grid = grid[1, 1:].subgridspec(1, 3, wspace=0.38)
         self.shot_axes = {
             field: self.fig.add_subplot(shot_grid[0, index])
@@ -573,38 +836,53 @@ class BadImageSelectionGUI:
             fontweight="bold",
         )
 
-        self.low_sigma_slider = Slider(
-            control_axes(0.05, 0.83, 0.90, 0.040),
-            "Lower σ",
+        self.low_sigma_slider = _PreviewSlider(
+            control_axes(0.05, 0.83, 0.90, 0.043),
+            r"Lower $\sigma$",
             0.0,
             6.0,
             valinit=3.0,
             valstep=0.1,
+            valfmt="%.1f",
+            initcolor="none",
+            **_SLIDER_STYLE,
         )
-        self.high_sigma_slider = Slider(
-            control_axes(0.05, 0.75, 0.90, 0.040),
-            "Upper σ",
+        self.high_sigma_slider = _PreviewSlider(
+            control_axes(0.05, 0.75, 0.90, 0.043),
+            r"Upper $\sigma$",
             0.0,
             6.0,
             valinit=3.0,
             valstep=0.1,
+            valfmt="%.1f",
+            initcolor="none",
+            **_SLIDER_STYLE,
         )
-        self.max_image_slider = Slider(
-            control_axes(0.05, 0.68, 0.90, 0.040),
+        self.max_image_slider = _PreviewSlider(
+            control_axes(0.05, 0.67, 0.90, 0.043),
             "Max shot ID" if hasattr(self.image_processing, "sources") else "Max image",
             self.min_image_number,
             self.max_image_number,
             valinit=self.max_image_number,
             valstep=1,
+            valfmt="%d",
+            initcolor="none",
+            **_SLIDER_STYLE,
         )
+        for slider in (self.low_sigma_slider, self.high_sigma_slider, self.max_image_slider):
+            slider.label.set(position=(0, 1.05), ha="left", fontsize=10)
+            slider.valtext.set(position=(1, 1.05), ha="right", fontsize=10)
 
-        self.range_panel = control_axes(0.02, 0.215, 0.96, 0.425)
-        self.range_panel.set_facecolor("0.96")
+        self.range_panel = control_axes(0.02, 0.275, 0.96, 0.355)
+        self.range_panel.set_facecolor(_GUI_THEME["figure.facecolor"])
         self.range_panel.set_xticks([])
         self.range_panel.set_yticks([])
-        self.range_panel.set_title("Momentum plot ranges", fontsize=8, pad=4)
-        self.fig.text(control_left + 0.545 * control_width, control_bottom + 0.625 * control_height, "Min", ha="center", va="center", fontsize=7)
-        self.fig.text(control_left + 0.825 * control_width, control_bottom + 0.625 * control_height, "Max", ha="center", va="center", fontsize=7)
+        self.range_panel.set_title("Momentum plot ranges", fontsize=10, pad=4)
+        for x, label in ((0.545, "Min"), (0.825, "Max")):
+            self.fig.text(
+                control_left + x * control_width, control_bottom + 0.61 * control_height,
+                label, ha="center", va="center", fontsize=9,
+            )
 
         def range_row(label: str, y_fraction: float) -> Tuple[TextBox, TextBox]:
             self.fig.text(
@@ -613,58 +891,48 @@ class BadImageSelectionGUI:
                 label,
                 ha="left",
                 va="center",
-                fontsize=7,
+                fontsize=9,
             )
             boxes = (
-                TextBox(control_axes(0.42, y_fraction - 0.0275, 0.25, 0.055), "", initial="auto"),
-                TextBox(control_axes(0.70, y_fraction - 0.0275, 0.25, 0.055), "", initial="auto"),
+                _text_box(control_axes(0.42, y_fraction - 0.0275, 0.25, 0.055), "", initial="auto"),
+                _text_box(control_axes(0.70, y_fraction - 0.0275, 0.25, 0.055), "", initial="auto"),
             )
-            for box in boxes:
-                box.text_disp.set_fontsize(8)
             return boxes
 
-        self.k_min_box, self.k_max_box = range_row("k", 0.55)
-        self.log_nk_y_min_box, self.log_nk_y_max_box = range_row("log n(k)", 0.465)
-        self.linear_nk_y_min_box, self.linear_nk_y_max_box = range_row("linear n(k)", 0.38)
-        self.btn_apply_plot_ranges = Button(control_axes(0.05, 0.245, 0.42, 0.045), "Apply ranges")
-        self.btn_reset_plot_ranges = Button(control_axes(0.53, 0.245, 0.42, 0.045), "Reset ranges")
+        self.k_min_box, self.k_max_box = range_row(_K_LABEL, 0.545)
+        self.log_nk_y_min_box, self.log_nk_y_max_box = range_row(r"$n_k$ (log)", 0.475)
+        self.linear_nk_y_min_box, self.linear_nk_y_max_box = range_row(r"$n_k$ (linear)", 0.405)
+        self.btn_apply_plot_ranges = _button(control_axes(0.05, 0.305, 0.42, 0.045), "Apply ranges")
+        self.btn_reset_plot_ranges = _button(control_axes(0.53, 0.305, 0.42, 0.045), "Reset ranges")
 
-        self.btn_prev = Button(control_axes(0.02, 0.16, 0.46, 0.040), "Previous")
-        self.btn_next = Button(control_axes(0.52, 0.16, 0.46, 0.040), "Next")
-        self.btn_reset_group = Button(control_axes(0.02, 0.115, 0.96, 0.035), "Unblank group")
-        self.btn_reset_all = Button(control_axes(0.02, 0.075, 0.46, 0.030), "Reset all")
-        self.btn_load = Button(control_axes(0.52, 0.075, 0.46, 0.030), "Load JSON")
-        self.btn_stop = Button(control_axes(0.02, 0.040, 0.96, 0.028), "Stop pipeline")
-        self.btn_exit = Button(control_axes(0.02, 0.005, 0.46, 0.028), "Exit without saving")
-        self.btn_save = Button(control_axes(0.52, 0.005, 0.46, 0.028), "Save and close")
-        for button in (self.btn_apply_plot_ranges, self.btn_reset_plot_ranges):
-            button.label.set_fontsize(7)
-        for button in (
-            self.btn_prev,
-            self.btn_next,
-            self.btn_reset_group,
-            self.btn_reset_all,
-            self.btn_save,
-        ):
-            button.label.set_fontsize(8)
-        self.btn_load.label.set_fontsize(8)
-        self.btn_exit.label.set_fontsize(7)
-        self.btn_stop.label.set_fontsize(7)
+        self.btn_prev = _button(control_axes(0.02, 0.163, 0.46, 0.075), "Previous")
+        self.btn_next = _button(control_axes(0.52, 0.163, 0.46, 0.075), "Next")
+        self.btn_reset_group = _button(control_axes(0.02, 0.093, 0.46, 0.040), "Unblank group")
+        self.btn_stop = _button(control_axes(0.52, 0.093, 0.46, 0.040), "Stop pipeline")
+        self.btn_load = _button(control_axes(0.02, 0.005, 0.46, 0.058), "Load JSON")
+        self.btn_save = _button(control_axes(0.52, 0.005, 0.46, 0.058), "Save and close", primary=True)
+        for button in (self.btn_prev, self.btn_next, self.btn_load, self.btn_save):
+            button.label.set_fontsize(12)
 
-        self.low_sigma_slider.on_changed(self._on_sigma_changed)
-        self.high_sigma_slider.on_changed(self._on_sigma_changed)
-        self.max_image_slider.on_changed(self._on_max_image_changed)
+        self.low_sigma_slider.connect_preview(self._on_sigma_changed)
+        self.high_sigma_slider.connect_preview(self._on_sigma_changed)
+        self.max_image_slider.connect_preview(self._on_max_image_changed)
         self.btn_apply_plot_ranges.on_clicked(self._apply_plot_ranges)
         self.btn_reset_plot_ranges.on_clicked(self._reset_plot_ranges)
         self.btn_prev.on_clicked(self._prev_group)
         self.btn_next.on_clicked(self._next_group)
         self.btn_reset_group.on_clicked(self._reset_group)
-        self.btn_reset_all.on_clicked(self._reset_all)
         self.btn_load.on_clicked(self._load_blanks)
         self.btn_stop.on_clicked(self._stop_pipeline)
-        self.btn_exit.on_clicked(self._exit_without_saving)
         self.btn_save.on_clicked(self._save_and_close)
         self.fig.canvas.mpl_connect("pick_event", self._on_pick)
+        self.group_title = self.fig.suptitle("", x=0.04, y=0.96, ha="left", fontsize=16)
+        self.blank_count_text = self.fig.text(0.04, 0.905, "", fontsize=11)
+        self.fig.legend(
+            [Line2D([], [], color=_ACCENT), Line2D([], [], color=_EXCLUDED, linestyle="--")],
+            ["Kept", "Removed"],
+            loc="upper right", bbox_to_anchor=(0.97, 0.95), ncol=2, frameon=False,
+        )
 
         self._recalculate_sigma_blanks()
         self._refresh_plot()
@@ -719,32 +987,47 @@ class BadImageSelectionGUI:
             for group in self.groups
         }
 
+    @mpl.rc_context(_GUI_THEME)
     def _refresh_plot(self) -> None:
         group = self._current_group()
         params = group.as_dict()
         group_blanks = self._effective_group_blanks(group)
+        plot_context = (self.group_idx, self.k_range, self.log_nk_y_range, self.linear_nk_y_range)
+        if plot_context == self._plotted_group:
+            self._update_blank_styles(group_blanks)
+            self.fig.canvas.draw_idle()
+            return
+        self._plotted_group = plot_context
 
         self.artist_to_inum.clear()
         for axis in self.axes:
             axis.clear()
+            _style_plot(axis)
 
-        self.ax_profiles.set_title("Individual momentum distributions")
-        self.ax_profiles.set_xlabel("k")
-        self.ax_profiles.set_ylabel("nk")
+        self.ax_profiles.set_title("Momentum distributions · log scale")
+        self.ax_profiles.set_xlabel(_K_LABEL)
+        self.ax_profiles.set_ylabel(_NK_LABEL)
         self.ax_profiles.set_xscale("log")
         self.ax_profiles.set_yscale("log")
 
-        self.ax_linear_nk.set_title("Individual momentum distributions (linear scale)")
-        self.ax_linear_nk.set_xlabel("k")
-        self.ax_linear_nk.set_ylabel("nk")
+        self.ax_linear_nk.set_title("Momentum distributions · linear scale")
+        self.ax_linear_nk.set_xlabel(_K_LABEL)
+        self.ax_linear_nk.set_ylabel(_NK_LABEL)
         self.ax_linear_nk.set_xscale("log")
         self.ax_linear_nk.set_yscale("linear")
 
-        shot_axis_label = "Combined shot ID" if hasattr(self.image_processing, "sources") else "Image number"
+        shot_axis_label = r"$i$ (shot ID)" if hasattr(self.image_processing, "sources") else r"$i$ (image number)"
+        metric_labels = {
+            "N": ("Atom number", r"$N$ (atoms)"),
+            "CtrX": ("Fitted centre · horizontal", r"$x_{\mathrm{ctr}}$"),
+            "CtrY": ("Fitted centre · vertical", r"$y_{\mathrm{ctr}}$"),
+        }
         for field, axis in self.shot_axes.items():
-            axis.set_title("Atom number N" if field == "N" else field)
+            title, label = metric_labels[field]
+            axis.set_title(title)
             axis.set_xlabel(shot_axis_label)
-            axis.set_ylabel(field)
+            axis.set_ylabel(label)
+            axis.xaxis.set_major_locator(MaxNLocator(integer=True))
         if hasattr(self.image_processing, "sources"):
             def source_coordinate(x, y):
                 shot_id = int(round(x))
@@ -756,31 +1039,30 @@ class BadImageSelectionGUI:
             for axis in self.shot_axes.values():
                 axis.format_coord = source_coordinate
 
-        cmap = plt.cm.get_cmap("tab20", max(1, len(group.run_numbers)))
         shot_values = {field: [] for field in self.shot_axes}
         x_values = group.run_numbers
+        first, last = min(x_values), max(x_values)
+        norm = mpl.colors.Normalize(first, last) if first != last else mpl.colors.Normalize(first - .5, first + .5)
+        self.shot_colorbar.mappable.set_norm(norm)
+        ticks = np.linspace(first, last, min(5, last - first + 1))
+        self.shot_colorbar.set_ticks(np.rint(ticks).astype(int))
+        self._shot_colors = {inum: _SEQUENCE_COLORS(norm(inum)) for inum in x_values}
 
-        for idx, inum in enumerate(group.run_numbers):
-            color = cmap(idx)
+        for inum in group.run_numbers:
             data = self.image_processing[inum]
-            k_vals = _ensure_numeric_array(data["k"]) 
-            nk_vals = _ensure_numeric_array(data["nk"]) 
+            k_vals = _ensure_numeric_array(data["k"])
+            nk_vals = _ensure_numeric_array(data["nk"])
             calc = data["calc"]
             valid_log = np.isfinite(k_vals) & np.isfinite(nk_vals) & (k_vals > 0) & (nk_vals > 0)
             valid_linear = np.isfinite(k_vals) & np.isfinite(nk_vals) & (k_vals > 0)
-            alpha = 0.2 if inum in group_blanks else 0.9
             profile_line, = self.ax_profiles.plot(
                 k_vals[valid_log],
                 nk_vals[valid_log],
-                color=color,
-                alpha=alpha,
                 picker=5,
             )
             linear_profile_line, = self.ax_linear_nk.plot(
                 k_vals[valid_linear],
                 nk_vals[valid_linear],
-                color=color,
-                alpha=alpha,
                 picker=5,
             )
             self.artist_to_inum[profile_line] = inum
@@ -793,7 +1075,7 @@ class BadImageSelectionGUI:
                     value = np.nan
                 shot_values[field].append(value)
                 if np.isfinite(value):
-                    point = axis.scatter([inum], [value], color=[color], alpha=alpha, picker=True, s=45)
+                    point, = axis.plot(inum, value, "o", linestyle="None", markersize=6, picker=5)
                     self.artist_to_inum[point] = inum
 
         for field, axis in self.shot_axes.items():
@@ -812,20 +1094,18 @@ class BadImageSelectionGUI:
                         boundary, color="0.5", alpha=0.3,
                         linewidth=0.8, linestyle="--", zorder=0,
                     )
-        if self.k_range is not None:
-            self.ax_profiles.set_xlim(*self.k_range)
-            self.ax_linear_nk.set_xlim(*self.k_range)
-        if self.log_nk_y_range is not None:
-            self.ax_profiles.set_ylim(*self.log_nk_y_range)
-        if self.linear_nk_y_range is not None:
-            self.ax_linear_nk.set_ylim(*self.linear_nk_y_range)
+        for axis, y_range in (
+            (self.ax_profiles, self.log_nk_y_range),
+            (self.ax_linear_nk, self.linear_nk_y_range),
+        ):
+            if self.k_range is not None:
+                axis.set_xlim(_resolve_plot_limits(axis.xaxis, self.k_range))
+            if y_range is not None:
+                axis.set_ylim(_resolve_plot_limits(axis.yaxis, y_range))
 
         title = ", ".join(f"{k}={v}" for k, v in params.items())
-        self.fig.suptitle(
-            f"Group {self.group_idx + 1}/{len(self.groups)} | {title}\n"
-            f"Effective blanks in this group: {sum(i in group_blanks for i in group.run_numbers)}",
-            fontsize=11,
-        )
+        self.group_title.set_text(f"Group {self.group_idx + 1}/{len(self.groups)} · {title}")
+        self._update_blank_styles(group_blanks, force=True)
         if self.final_status_text is not None:
             self.final_status_text.remove()
         self.final_status_text = None
@@ -842,15 +1122,33 @@ class BadImageSelectionGUI:
             )
         self.fig.canvas.draw_idle()
 
+    def _update_blank_styles(self, group_blanks: set[int], *, force: bool = False) -> None:
+        changed = self._plotted_blanks ^ group_blanks
+        for artist, inum in self.artist_to_inum.items():
+            if not force and inum not in changed:
+                continue
+            removed = inum in group_blanks
+            color = _EXCLUDED if removed else self._shot_colors[inum]
+            artist.set(color=color, alpha=0.8 if removed else 0.95, zorder=2 if removed else 3)
+            if artist.get_marker() == "o":
+                artist.set(markeredgecolor=color, markerfacecolor="white" if removed else color)
+            else:
+                artist.set(linestyle="--" if removed else "-", linewidth=1.0 if removed else 1.4)
+        self._plotted_blanks = group_blanks
+        shots = self._current_group().run_numbers
+        count = sum(inum in group_blanks for inum in shots)
+        self.blank_count_text.set_text(f"{count} of {len(shots)} images removed")
+
     def _on_pick(self, event: Any) -> None:
-        artist = event.artist
-        inum = self.artist_to_inum.get(artist)
-        if inum is None and isinstance(artist, Line2D):
-            inum = self.artist_to_inum.get(artist)
+        inum = self.artist_to_inum.get(event.artist)
         if inum is None:
             return
         if inum in self._cutoff_blanks():
             return
+        mouse_event = getattr(event, "mouseevent", None)
+        if mouse_event is not None and mouse_event is self._last_pick_mouse_event:
+            return
+        self._last_pick_mouse_event = mouse_event
         if inum in self._effective_blanks():
             self.manual_blanks.discard(inum)
             # Restoring a known blank changes the reference population and may
@@ -875,43 +1173,19 @@ class BadImageSelectionGUI:
         self._recalculate_sigma_blanks()
         self._refresh_plot()
 
-    @staticmethod
-    def _range_from_text_boxes(
-        min_box: TextBox,
-        max_box: TextBox,
-        label: str,
-        *,
-        positive: bool,
-    ) -> Optional[Tuple[float, float]]:
-        """Read a range, with ``auto`` in both fields restoring autoscaling."""
-        min_text = min_box.text.strip().lower()
-        max_text = max_box.text.strip().lower()
-        if min_text == max_text == "auto":
-            return None
-        try:
-            lower = float(min_text)
-            upper = float(max_text)
-        except ValueError:
-            raise ValueError(f"Enter both {label} limits, or use auto for both.") from None
-        if upper <= lower:
-            raise ValueError(f"The {label} maximum must be greater than its minimum.")
-        if positive and lower <= 0:
-            raise ValueError(f"The {label} minimum must be positive.")
-        return lower, upper
-
     def _apply_plot_ranges(self, _: Any) -> None:
         """Apply all requested momentum-plot axis ranges at once."""
         try:
-            self.k_range = self._range_from_text_boxes(
+            k_range = _read_plot_limits(
                 self.k_min_box, self.k_max_box, "k", positive=True
             )
-            self.log_nk_y_range = self._range_from_text_boxes(
+            log_range = _read_plot_limits(
                 self.log_nk_y_min_box,
                 self.log_nk_y_max_box,
                 "log n(k)",
                 positive=True,
             )
-            self.linear_nk_y_range = self._range_from_text_boxes(
+            linear_range = _read_plot_limits(
                 self.linear_nk_y_min_box,
                 self.linear_nk_y_max_box,
                 "linear n(k)",
@@ -921,7 +1195,8 @@ class BadImageSelectionGUI:
             self.range_panel.set_title(str(exc), fontsize=7, color="red", pad=4)
             self.fig.canvas.draw_idle()
             return
-        self.range_panel.set_title("Momentum plot ranges", fontsize=8, color="black", pad=4)
+        self.k_range, self.log_nk_y_range, self.linear_nk_y_range = k_range, log_range, linear_range
+        self.range_panel.set_title("Momentum plot ranges", fontsize=10, color=_GUI_THEME["text.color"], pad=4)
         self._refresh_plot()
 
     def _reset_plot_ranges(self, _: Any) -> None:
@@ -934,7 +1209,7 @@ class BadImageSelectionGUI:
         self.log_nk_y_max_box.set_val("auto")
         self.linear_nk_y_min_box.set_val("auto")
         self.linear_nk_y_max_box.set_val("auto")
-        self.range_panel.set_title("Momentum plot ranges", fontsize=8, color="black", pad=4)
+        self.range_panel.set_title("Momentum plot ranges", fontsize=10, color=_GUI_THEME["text.color"], pad=4)
         self._refresh_plot()
 
     def _prev_group(self, _: Any) -> None:
@@ -950,19 +1225,6 @@ class BadImageSelectionGUI:
         for inum in group.run_numbers:
             self.manual_blanks.discard(inum)
             self.manual_includes.discard(inum)
-        self._recalculate_sigma_blanks()
-        self._refresh_plot()
-
-    def _reset_all(self, _: Any) -> None:
-        self.manual_blanks.clear()
-        self.manual_includes.clear()
-        self.max_image_number = max(
-            inum for group in self.groups for inum in group.run_numbers
-        )
-        self.max_image_slider.set_val(self.max_image_number)
-        self.sigma_thresholds = (3.0, 3.0)
-        self.low_sigma_slider.set_val(3.0)
-        self.high_sigma_slider.set_val(3.0)
         self._recalculate_sigma_blanks()
         self._refresh_plot()
 
@@ -1008,12 +1270,7 @@ class BadImageSelectionGUI:
         self.save()
         plt.close(self.fig)
 
-    def _exit_without_saving(self, _: Any) -> None:
-        self.save_on_close = False
-        plt.close(self.fig)
-
     def _stop_pipeline(self, _: Any) -> None:
-        self.save_on_close = False
         self.stop_pipeline = True
         plt.close(self.fig)
 
@@ -1021,8 +1278,7 @@ class BadImageSelectionGUI:
         plt.show()
         if self.stop_pipeline:
             raise SystemExit("Pipeline stopped by user.")
-        if self.save_on_close:
-            self.save()
+        self.save()
         return self._effective_blanks()
 
 
@@ -1061,10 +1317,11 @@ def _read_detuning_settings(payload):
 
 
 def _combine_largest_tof(profiles, selections, tof_parameter, detuning_parameter,
-                         reference_detuning):
+                         reference_detuning, *, report: _Progress = _ignore_progress):
     """Pool selected shots at the largest TOF, retaining them for final binning."""
     result = []
-    for _, members in _group_for_patching(profiles, tof_parameter, detuning_parameter):
+    patch_sets = _group_for_patching(profiles, tof_parameter, detuning_parameter)
+    for _, members in _progress_items(patch_sets, report, "Combining detunings by patch set"):
         largest = max(float(p.group.as_dict()[tof_parameter]) for p in members)
         selected, ranges, shots = [], {}, []
         largest_members = []
@@ -1103,6 +1360,7 @@ def _combine_largest_tof(profiles, selections, tof_parameter, detuning_parameter
 
 
 class DetuningRescaleGUI:
+    @mpl.rc_context(_GUI_THEME)
     def __init__(
         self,
         averaged_profiles: Sequence[AveragedProfile],
@@ -1116,7 +1374,6 @@ class DetuningRescaleGUI:
         self.detuning_parameter = detuning_parameter
         self.non_detuned_value = non_detuned_value
         self.output_dir = output_dir
-        self.save_on_close = True
         self.stop_pipeline = False
         self.all_profiles = list(averaged_profiles)
         self.sort_parameter = sort_parameter
@@ -1162,88 +1419,53 @@ class DetuningRescaleGUI:
         self.status_text = self.fig.text(0.06, 0.275, "", color="tab:green")
         self.ax.set_xscale("log")
         self.ax.set_yscale("log")
-        self.ax.set_xlabel("k")
-        self.ax.set_ylabel("nk")
+        self.ax.set_xlabel(_K_LABEL)
+        self.ax.set_ylabel(_NK_LABEL)
 
         self.fig.text(0.58, 0.94, "Detunings — scale: Enter to preview, Confirm to save", fontsize=9)
-        self.btn_confirm = Button(self.fig.add_axes([0.25, 0.17, 0.18, 0.055]), "Confirm")
-        self.btn_prev = Button(self.fig.add_axes([0.46, 0.17, 0.10, 0.055]), "Previous")
-        self.btn_next = Button(self.fig.add_axes([0.58, 0.17, 0.10, 0.055]), "Next")
-        self.btn_exit = Button(self.fig.add_axes([0.72, 0.17, 0.10, 0.055]), "Exit w/o save")
-        self.btn_save = Button(self.fig.add_axes([0.83, 0.17, 0.09, 0.055]), "Save and close")
+        self.btn_confirm = _button(self.fig.add_axes([0.25, 0.17, 0.18, 0.055]), "Confirm", primary=True)
+        self.btn_prev = _button(self.fig.add_axes([0.45, 0.17, 0.13, 0.055]), "Previous")
+        self.btn_next = _button(self.fig.add_axes([0.60, 0.17, 0.13, 0.055]), "Next")
+        self.btn_save = _button(self.fig.add_axes([0.83, 0.17, 0.09, 0.055]), "Save and close", primary=True)
 
         # Put labels above the text boxes so they cannot be clipped by them.
-        for x_position, label in ((0.06, "x min"), (0.20, "x max"), (0.34, "y min"), (0.48, "y max")):
+        for x_position, label in (
+            (0.06, r"$k_{\min}$"), (0.20, r"$k_{\max}$"),
+            (0.34, r"$n_k$ min"), (0.48, r"$n_k$ max"),
+        ):
             self.fig.text(x_position, 0.115, label, ha="left", va="bottom")
-        self.xmin_box = TextBox(self.fig.add_axes([0.06, 0.055, 0.12, 0.045]), "")
-        self.xmax_box = TextBox(self.fig.add_axes([0.20, 0.055, 0.12, 0.045]), "")
-        self.ymin_box = TextBox(self.fig.add_axes([0.34, 0.055, 0.12, 0.045]), "")
-        self.ymax_box = TextBox(self.fig.add_axes([0.48, 0.055, 0.12, 0.045]), "")
-        self.btn_apply_limits = Button(self.fig.add_axes([0.63, 0.055, 0.10, 0.045]), "Apply limits")
-        self.btn_reset_limits = Button(self.fig.add_axes([0.74, 0.055, 0.08, 0.045]), "Reset limits")
-        self.btn_load = Button(self.fig.add_axes([0.83, 0.055, 0.09, 0.045]), "Load JSON")
-        self.btn_stop = Button(self.fig.add_axes([0.72, 0.125, 0.20, 0.03]), "Stop pipeline")
-        self.btn_exit.label.set_fontsize(7)
-        self.btn_save.label.set_fontsize(7)
-        self.btn_load.label.set_fontsize(7)
-        self.btn_stop.label.set_fontsize(7)
-
+        self.xmin_box = _text_box(self.fig.add_axes([0.06, 0.055, 0.12, 0.045]), "", initial="auto")
+        self.xmax_box = _text_box(self.fig.add_axes([0.20, 0.055, 0.12, 0.045]), "", initial="auto")
+        self.ymin_box = _text_box(self.fig.add_axes([0.34, 0.055, 0.12, 0.045]), "", initial="auto")
+        self.ymax_box = _text_box(self.fig.add_axes([0.48, 0.055, 0.12, 0.045]), "", initial="auto")
+        self.btn_apply_limits = _button(self.fig.add_axes([0.63, 0.055, 0.10, 0.045]), "Apply limits")
+        self.btn_reset_limits = _button(self.fig.add_axes([0.74, 0.055, 0.08, 0.045]), "Reset limits")
+        self.btn_load = _button(self.fig.add_axes([0.83, 0.055, 0.09, 0.045]), "Load JSON")
+        self.btn_stop = _button(self.fig.add_axes([0.72, 0.125, 0.20, 0.03]), "Stop pipeline")
         # callbacks
         self.btn_confirm.on_clicked(self._confirm_scale)
         self.btn_prev.on_clicked(self._prev_comparison)
         self.btn_next.on_clicked(self._next_comparison)
         self.btn_stop.on_clicked(self._stop_pipeline)
-        self.btn_exit.on_clicked(self._exit_without_saving)
         self.btn_save.on_clicked(self._save_and_close)
         self.btn_apply_limits.on_clicked(self._apply_limits)
         self.btn_reset_limits.on_clicked(self._reset_limits)
         self.btn_load.on_clicked(self._load_scale_factors)
 
-        # initialize default axis limits
-        self._default_xlim = None
         self._default_ylim = (100.0, 1e8)
         # persistent user-specified limits (None means not set)
-        self.user_xlim: Optional[Tuple[float, float]] = None
-        self.user_ylim: Optional[Tuple[float, float]] = None
+        self.user_xlim: _PlotLimits = None
+        self.user_ylim: _PlotLimits = None
 
         self._refresh_plot()
 
     def _apply_limits(self, _: Any) -> None:
-        # parse boxes and store as persistent user limits, then refresh
-        try:
-            xmin = float(self.xmin_box.text.strip()) if self.xmin_box.text.strip() else None
-            xmax = float(self.xmax_box.text.strip()) if self.xmax_box.text.strip() else None
-            ymin = float(self.ymin_box.text.strip()) if self.ymin_box.text.strip() else None
-            ymax = float(self.ymax_box.text.strip()) if self.ymax_box.text.strip() else None
-            if xmin is not None and xmax is not None:
-                self.user_xlim = (xmin, xmax)
-            else:
-                self.user_xlim = None
-            if ymin is not None and ymax is not None:
-                self.user_ylim = (ymin, ymax)
-            else:
-                self.user_ylim = None
-        except Exception:
-            return
-        self._refresh_plot(keep_preview=True)
+        self._refresh_plot(keep_preview=True, validate_limits=True)
 
     def _reset_limits(self, _: Any) -> None:
-        # clear text boxes and reset to defaults
-        try:
-            self.xmin_box.set_val("")
-            self.xmax_box.set_val("")
-            self.ymin_box.set_val("")
-            self.ymax_box.set_val("")
-        except Exception:
-            pass
-        # clear persistent user limits
-        self.user_xlim = None
-        self.user_ylim = None
-        if self._default_xlim and self._default_xlim[0] is not None:
-            self.ax.set_xlim(self._default_xlim)
-        if self._default_ylim and self._default_ylim[0] is not None:
-            self.ax.set_ylim(self._default_ylim)
-        self.fig.canvas.draw_idle()
+        for box in (self.xmin_box, self.xmax_box, self.ymin_box, self.ymax_box):
+            box.set_val("auto")
+        self._apply_limits(None)
 
     def _build_pairs(self) -> List[Tuple[AveragedProfile, AveragedProfile]]:
         pairs: List[Tuple[AveragedProfile, AveragedProfile]] = []
@@ -1353,15 +1575,16 @@ class DetuningRescaleGUI:
                       if all(p.group.as_dict()[n] == v for n, v in other.items()))
         is_largest = float(params[self.tof_parameter]) == largest
         spacing = min(.15, .6 / len(profiles))
+        row_scale = spacing / .15
         for index, profile in enumerate(profiles):
             key = profile.group.key
             setting = self.selections[key]
             y = .86 - index * spacing
             detuning = profile.group.as_dict()[self.detuning_parameter]
-            color = f"C{index % 10}"
+            color = _DETUNING_COLORS[index % len(_DETUNING_COLORS)]
             label = f"{self.detuning_parameter}={detuning}"
             if is_largest:
-                check = CheckButtons(self.fig.add_axes([.60, y, .21, .035]),
+                check = CheckButtons(self.fig.add_axes([.60, y, .21, .035 * row_scale]),
                                      [label], [setting["enabled"]])
                 check.labels[0].set_color(color)
             else:
@@ -1371,7 +1594,7 @@ class DetuningRescaleGUI:
                 if scale is None:
                     scale = self._initial_scale_for_detuning(detuning)
                 self.current_scales[detuning] = scale
-                box = TextBox(self.fig.add_axes([.87, y, .08, .035]),
+                box = _text_box(self.fig.add_axes([.87, y, .08, .035 * row_scale]),
                               "Scale ", initial=f"{scale:.6g}")
                 box.on_submit(lambda text: self._preview_scale())
                 self.scale_boxes[detuning] = box
@@ -1380,21 +1603,28 @@ class DetuningRescaleGUI:
             bounds = _default_detuning_selections([profile])[key]
             lo = min(bounds["k_min"], setting["k_min"])
             hi = max(bounds["k_max"], setting["k_max"])
-            slider = RangeSlider(self.fig.add_axes([.63, y-.033, .32, .018]), "",
-                                 np.log10(lo), np.log10(hi if hi > lo else lo * 1.01),
-                                 valinit=np.log10([setting["k_min"], setting["k_max"]]), valfmt="")
+            slider = _PreviewRangeSlider(
+                self.fig.add_axes([.63, y - .037 * row_scale, .32, .035 * row_scale]), "",
+                np.log10(lo), np.log10(hi if hi > lo else lo * 1.01),
+                valinit=np.log10([setting["k_min"], setting["k_max"]]), valfmt="",
+                **_SLIDER_STYLE,
+            )
             slider.valtext.set_visible(False)
-            low = TextBox(self.fig.add_axes([.66, y-.076, .10, .028]), "k min ", initial=f'{setting["k_min"]:.12g}')
-            high = TextBox(self.fig.add_axes([.85, y-.076, .10, .028]), "k max ", initial=f'{setting["k_max"]:.12g}')
+            low = _text_box(
+                self.fig.add_axes([.66, y - .076 * row_scale, .10, .032 * row_scale]),
+                r"$k_{\min}$", initial=_format_k(setting["k_min"]),
+            )
+            high = _text_box(
+                self.fig.add_axes([.85, y - .076 * row_scale, .10, .032 * row_scale]),
+                r"$k_{\max}$", initial=_format_k(setting["k_max"]),
+            )
             def toggle(_, key=key, check=check):
                 self.selections[key]["enabled"] = bool(check.get_status()[0])
                 self._refresh_plot(keep_preview=True)
             def update_range(a, b, key=key, low=low, high=high):
                 self.selections[key].update(k_min=float(a), k_max=float(b))
                 for box, value in ((low, a), (high, b)):
-                    box.eventson = False
-                    box.set_val(f"{value:.12g}")
-                    box.eventson = True
+                    _show_k(box, value)
                 self._refresh_plot(keep_preview=True)
 
             def slide(values, key=key, bounds=bounds, update=update_range):
@@ -1412,6 +1642,8 @@ class DetuningRescaleGUI:
                 update(*endpoints)
 
             def submit(text, endpoint, key=key, slider=slider, update=update_range):
+                if text.strip() == _format_k(self.selections[key][endpoint]):
+                    return
                 try:
                     a = float(text) if endpoint == "k_min" else self.selections[key]["k_min"]
                     b = float(text) if endpoint == "k_max" else self.selections[key]["k_max"]
@@ -1428,18 +1660,34 @@ class DetuningRescaleGUI:
                     self.status_text.set_text("k ranges must be finite, positive and ordered.")
                     self.fig.canvas.draw_idle()
             check.on_clicked(toggle)
-            slider.on_changed(slide)
+            slider.connect_preview(slide)
             low.on_submit(lambda text, submit=submit: submit(text, "k_min"))
             high.on_submit(lambda text, submit=submit: submit(text, "k_max"))
             self.selection_widgets.extend([check, slider, low, high])
             self.selection_controls[key] = (check, slider, low, high)
 
-    def _refresh_plot(self, keep_preview: bool = False) -> None:
+    @mpl.rc_context(_GUI_THEME)
+    def _refresh_plot(self, keep_preview: bool = False, *, validate_limits: bool = False) -> None:
+        try:
+            xlim = _read_plot_limits(self.xmin_box, self.xmax_box, "k", positive=True)
+            ylim = _read_plot_limits(self.ymin_box, self.ymax_box, "n(k)", positive=True)
+        except ValueError as exc:
+            if validate_limits:
+                self.status_text.set_text(str(exc))
+                self.status_text.set_color("tab:red")
+                self.fig.canvas.draw_idle()
+                return
+        else:
+            self.user_xlim, self.user_ylim = xlim, ylim
+            if validate_limits:
+                self.status_text.set_text("")
+
         self.ax.clear()
+        _style_plot(self.ax)
         self.ax.set_xscale("log")
         self.ax.set_yscale("log")
-        self.ax.set_xlabel("k")
-        self.ax.set_ylabel("nk")
+        self.ax.set_xlabel(_K_LABEL)
+        self.ax.set_ylabel(_NK_LABEL)
 
         if not self.comparisons:
             self.ax.text(0.5, 0.5, "No detuned/reference pairs found.", ha="center", va="center")
@@ -1455,7 +1703,7 @@ class DetuningRescaleGUI:
         for index, profile in enumerate(profiles):
             detuning = profile.group.as_dict()[self.detuning_parameter]
             scale = self.current_scales.get(detuning, 1.0)
-            color = f"C{index % 10}"
+            color = _DETUNING_COLORS[index % len(_DETUNING_COLORS)]
             label = f"{self.detuning_parameter}={detuning}"
             label += " (reference)" if detuning == self.non_detuned_value else f" (×{scale:.6g})"
             mask = np.ones(profile.k.shape, dtype=bool)
@@ -1471,30 +1719,11 @@ class DetuningRescaleGUI:
                 err = profile.stderr[mask] * scale
                 self.ax.fill_between(k, nk - err, nk + err, color=color, alpha=.2)
 
-        self._default_xlim = (min(np.nanmin(profile.k) for profile in profiles),
-                              max(np.nanmax(profile.k) for profile in profiles))
+        default_xlim = (min(np.nanmin(profile.k) for profile in profiles),
+                        max(np.nanmax(profile.k) for profile in profiles))
 
-        # apply any user-specified limits in text boxes if present
-        try:
-            xmin_txt = self.xmin_box.text.strip()
-            xmax_txt = self.xmax_box.text.strip()
-            if xmin_txt and xmax_txt:
-                self.ax.set_xlim(float(xmin_txt), float(xmax_txt))
-            else:
-                if self._default_xlim[0] is not None:
-                    self.ax.set_xlim(self._default_xlim)
-        except Exception:
-            pass
-        try:
-            ymin_txt = self.ymin_box.text.strip()
-            ymax_txt = self.ymax_box.text.strip()
-            if ymin_txt and ymax_txt:
-                self.ax.set_ylim(float(ymin_txt), float(ymax_txt))
-            else:
-                if self._default_ylim[0] is not None:
-                    self.ax.set_ylim(self._default_ylim)
-        except Exception:
-            pass
+        self.ax.set_xlim(_resolve_plot_limits(self.ax.xaxis, self.user_xlim, default_xlim))
+        self.ax.set_ylim(_resolve_plot_limits(self.ax.yaxis, self.user_ylim, self._default_ylim))
 
         title = ", ".join(f"{k}={v}" for k, v in reference.group.params
                           if k != self.detuning_parameter)
@@ -1624,12 +1853,7 @@ class DetuningRescaleGUI:
         self.save()
         plt.close(self.fig)
 
-    def _exit_without_saving(self, _: Any) -> None:
-        self.save_on_close = False
-        plt.close(self.fig)
-
     def _stop_pipeline(self, _: Any) -> None:
-        self.save_on_close = False
         self.stop_pipeline = True
         plt.close(self.fig)
 
@@ -1640,13 +1864,12 @@ class DetuningRescaleGUI:
             plt.close(self.fig)
         if self.stop_pipeline:
             raise SystemExit("Pipeline stopped by user.")
-        if self.save_on_close:
-            _, factors = self.save()
-            return factors
-        return self._detuning_scale_factors()
+        _, factors = self.save()
+        return factors
 
 
 class PatchRangesGUI:
+    @mpl.rc_context(_GUI_THEME)
     def __init__(
         self,
         patch_sets: Sequence[Tuple[Tuple[Tuple[str, Any], ...], List[AveragedProfile]]],
@@ -1665,64 +1888,67 @@ class PatchRangesGUI:
             if name not in (tof_parameter, detuning_parameter)
         )
         self.patch_idx = 0
-        self.save_on_close = True
         self.stop_pipeline = False
 
         self.combo_bounds = self._compute_combo_bounds()
         self.validity_ranges: Dict[str, Tuple[float, float]] = dict(self.combo_bounds)
-        # Select combinations by increasing detuning, then decreasing time of flight.
-        # Use two stable sorts so the requested descending secondary ordering is
-        # retained without needing to negate parameter values.
+        # Present time of flight first. Detuning still distinguishes internal keys
+        # for legacy ranges and for series that were not combined upstream.
         self.combo_keys = sorted(
             sorted(
                 self.combo_bounds,
-                key=lambda key: self._sortable_value(self.combo_values[key][1]),
-                reverse=True,
+                key=lambda key: self._sortable_value(self.combo_values[key][0]),
             ),
-            key=lambda key: self._sortable_value(self.combo_values[key][0]),
+            key=lambda key: self._sortable_value(self.combo_values[key][1]),
+            reverse=True,
         )
-        colour_map = plt.get_cmap("tab20", max(len(self.combo_keys), 1))
+        self.combo_labels = {}
+        for label, keys in self._keys_by_label.items():
+            for index, key in enumerate(keys, 1):
+                self.combo_labels[key] = label if len(keys) == 1 else f"{label} · series {index}"
         self.combo_colors = {
-            combo_key: colour_map(index)
-            for index, combo_key in enumerate(self.combo_keys)
+            combo_key: _sequence_color(index, len(self.combo_keys))
+            for index, combo_key in enumerate(reversed(self.combo_keys))
         }
         self.selected_combo = self.combo_keys[0] if self.combo_keys else ""
-        self.nk_y_limits: Optional[Tuple[float, float]] = None
-        self.k2nk_y_limits: Optional[Tuple[float, float]] = None
+        self.nk_y_limits: _PlotLimits = None
+        self.k2nk_y_limits: _PlotLimits = None
 
         self.fig, (self.ax, self.ax_k2nk) = plt.subplots(1, 2, figsize=(18, 9))
         self.fig.subplots_adjust(bottom=0.38, left=0.06, right=0.88, top=0.72, wspace=0.28)
         self.fig.text(
             0.06,
             0.955,
-            f"Select ({self._range_label()})",
+            f"Patch validity ranges · Select {self._range_label()}",
+            fontsize=15,
             weight="bold",
             color="#1f2937",
         )
         self._build_combo_selector()
         self.patch_set_title = self.fig.text(0.42, 0.735, "", ha="center", fontsize=14, weight="bold")
-        self.status_text = self.fig.text(0.66, 0.205, "", color="tab:green")
+        self.status_text = self.fig.text(0.06, 0.082, "", color="tab:green")
         self.shared_legend: Optional[Any] = None
         self.box_radius_um = 21.0
 
-        self.slider_ax_min = self.fig.add_axes([0.06, 0.27, 0.50, 0.025])
-        self.slider_ax_max = self.fig.add_axes([0.06, 0.225, 0.50, 0.025])
-        self.k_min_box = TextBox(self.fig.add_axes([0.59, 0.262, 0.07, 0.04]), "", initial="")
-        self.k_max_box = TextBox(self.fig.add_axes([0.59, 0.217, 0.07, 0.04]), "", initial="")
+        self.slider_ax_min = self.fig.add_axes([0.087, 0.260, 0.473, 0.044])
+        self.slider_ax_max = self.fig.add_axes([0.087, 0.214, 0.473, 0.044])
+        self.fig.text(0.59, 0.315, r"$\mu\mathrm{m}^{-1}$")
+        self.k_min_box = _text_box(self.fig.add_axes([0.59, 0.262, 0.07, 0.04]), "", initial="")
+        self.k_max_box = _text_box(self.fig.add_axes([0.59, 0.217, 0.07, 0.04]), "", initial="")
         self.fig.text(0.68, 0.280, "or set to", color="#374151")
         self.fig.text(0.68, 0.235, "or set to", color="#374151")
-        self.k_min_box_radii_box = TextBox(
+        self.k_min_box_radii_box = _text_box(
             self.fig.add_axes([0.76, 0.262, 0.05, 0.04]), "", initial="3"
         )
-        self.k_max_box_radii_box = TextBox(
+        self.k_max_box_radii_box = _text_box(
             self.fig.add_axes([0.76, 0.217, 0.05, 0.04]), "", initial="7"
         )
         self.fig.text(0.82, 0.280, "box radii", color="#374151")
         self.fig.text(0.82, 0.235, "box radii", color="#374151")
-        self.btn_set_k_min_from_radii = Button(
+        self.btn_set_k_min_from_radii = _button(
             self.fig.add_axes([0.89, 0.262, 0.05, 0.04]), "Set"
         )
-        self.btn_set_k_max_from_radii = Button(
+        self.btn_set_k_max_from_radii = _button(
             self.fig.add_axes([0.89, 0.217, 0.05, 0.04]), "Set"
         )
         self.slider_min: Optional[Slider] = None
@@ -1737,15 +1963,15 @@ class PatchRangesGUI:
 
         self.fig.text(0.06, 0.20, r"$n_k$ y limits (log)", color="#374151")
         self.fig.text(0.33, 0.20, r"$k^2 n_k$ y limits (linear)", color="#374151")
-        self.nk_y_min_box = TextBox(self.fig.add_axes([0.06, 0.157, 0.12, 0.03]), "min", initial="auto")
-        self.nk_y_max_box = TextBox(self.fig.add_axes([0.06, 0.117, 0.12, 0.03]), "max", initial="auto")
-        self.k2nk_y_min_box = TextBox(self.fig.add_axes([0.33, 0.157, 0.12, 0.03]), "min", initial="auto")
-        self.k2nk_y_max_box = TextBox(self.fig.add_axes([0.33, 0.117, 0.12, 0.03]), "max", initial="auto")
-        self.btn_apply_y_limits = Button(self.fig.add_axes([0.50, 0.157, 0.12, 0.03]), "Apply y limits")
-        self.btn_auto_y_limits = Button(self.fig.add_axes([0.50, 0.117, 0.12, 0.03]), "Auto y limits")
+        self.nk_y_min_box = _text_box(self.fig.add_axes([0.06, 0.157, 0.12, 0.03]), "min", initial="auto")
+        self.nk_y_max_box = _text_box(self.fig.add_axes([0.06, 0.117, 0.12, 0.03]), "max", initial="auto")
+        self.k2nk_y_min_box = _text_box(self.fig.add_axes([0.33, 0.157, 0.12, 0.03]), "min", initial="auto")
+        self.k2nk_y_max_box = _text_box(self.fig.add_axes([0.33, 0.117, 0.12, 0.03]), "max", initial="auto")
+        self.btn_apply_y_limits = _button(self.fig.add_axes([0.50, 0.157, 0.12, 0.03]), "Apply y limits")
+        self.btn_auto_y_limits = _button(self.fig.add_axes([0.50, 0.117, 0.12, 0.03]), "Auto y limits")
         self.fig.text(0.66, 0.175, "Box radius (μm)", color="#374151")
-        self.box_radius_box = TextBox(self.fig.add_axes([0.78, 0.157, 0.08, 0.03]), "", initial="21")
-        self.btn_set_box_radius = Button(self.fig.add_axes([0.88, 0.157, 0.06, 0.03]), "Set")
+        self.box_radius_box = _text_box(self.fig.add_axes([0.78, 0.157, 0.08, 0.03]), "", initial="21")
+        self.btn_set_box_radius = _button(self.fig.add_axes([0.88, 0.157, 0.06, 0.03]), "Set")
         self.box_radius_box.on_submit(self._set_box_radius)
         self.btn_set_box_radius.on_clicked(self._set_box_radius)
         self.nk_y_min_box.on_submit(self._apply_y_limits)
@@ -1754,22 +1980,16 @@ class PatchRangesGUI:
         self.k2nk_y_max_box.on_submit(self._apply_y_limits)
         self.btn_apply_y_limits.on_clicked(self._apply_y_limits)
         self.btn_auto_y_limits.on_clicked(self._reset_y_limits)
-        self.fig.canvas.mpl_connect("button_press_event", self._clear_auto_y_limit_field)
 
-        self.btn_prev = Button(self.fig.add_axes([0.06, 0.02, 0.12, 0.045]), "Previous set")
-        self.btn_next = Button(self.fig.add_axes([0.20, 0.02, 0.12, 0.045]), "Next set")
-        self.btn_load = Button(self.fig.add_axes([0.34, 0.02, 0.12, 0.045]), "Load ranges")
-        self.btn_stop = Button(self.fig.add_axes([0.48, 0.02, 0.12, 0.045]), "Stop pipeline")
-        self.btn_exit = Button(self.fig.add_axes([0.62, 0.02, 0.12, 0.045]), "Exit w/o saving")
-        self.btn_save = Button(self.fig.add_axes([0.76, 0.02, 0.12, 0.045]), "Save and close")
-        self.btn_stop.label.set_fontsize(7)
-        self.btn_exit.label.set_fontsize(7)
-        self.btn_save.label.set_fontsize(7)
+        self.btn_prev = _button(self.fig.add_axes([0.06, 0.02, 0.15, 0.05]), "Previous set")
+        self.btn_next = _button(self.fig.add_axes([0.23, 0.02, 0.15, 0.05]), "Next set")
+        self.btn_load = _button(self.fig.add_axes([0.40, 0.02, 0.15, 0.045]), "Load ranges")
+        self.btn_stop = _button(self.fig.add_axes([0.58, 0.02, 0.15, 0.045]), "Stop pipeline")
+        self.btn_save = _button(self.fig.add_axes([0.76, 0.02, 0.12, 0.045]), "Save and close", primary=True)
         self.btn_prev.on_clicked(self._prev_set)
         self.btn_next.on_clicked(self._next_set)
         self.btn_load.on_clicked(self._load_ranges)
         self.btn_stop.on_clicked(self._stop_pipeline)
-        self.btn_exit.on_clicked(self._exit_without_saving)
         self.btn_save.on_clicked(self._save_and_close)
 
         self._refresh_plot()
@@ -1783,18 +2003,16 @@ class PatchRangesGUI:
         columns = min(4, max(1, ceil(sqrt(len(self.combo_keys)))))
         rows = ceil(len(self.combo_keys) / columns)
         left, bottom, width, height = 0.06, 0.775, 0.88, 0.15
-        gap_x, gap_y = 0.01, 0.012
+        gap_x, gap_y = 0.01, min(0.012, height / (4 * rows))
         button_width = (width - gap_x * (columns - 1)) / columns
         button_height = (height - gap_y * (rows - 1)) / rows
         for index, combo_key in enumerate(self.combo_keys):
             row, column = divmod(index, columns)
             x = left + column * (button_width + gap_x)
             y = bottom + (rows - 1 - row) * (button_height + gap_y)
-            button = Button(
+            button = _button(
                 self.fig.add_axes([x, y, button_width, button_height]),
-                combo_key,
-                color="#f1f5f9",
-                hovercolor="#dbeafe",
+                self.combo_labels[combo_key],
             )
             button.on_clicked(lambda _, key=combo_key: self._on_combo_selected(key))
             self.combo_buttons[combo_key] = button
@@ -1805,14 +2023,15 @@ class PatchRangesGUI:
             selected = combo_key == self.selected_combo
             # Button restores ``color`` after mouse events, so update that
             # property too; changing only the axes facecolor flashes briefly.
-            button.color = "#1e3a8a" if selected else "#f1f5f9"
-            button.hovercolor = "#1e40af" if selected else "#dbeafe"
+            button.color = _ACCENT if selected else "#e6edf6"
+            button.hovercolor = "#1a437f" if selected else "#d3e1f3"
             button.ax.set_facecolor(button.color)
             button.label.set_color("white" if selected else "#1f2937")
 
     def _compute_combo_bounds(self) -> Dict[str, Tuple[float, float]]:
         bounds: Dict[str, Tuple[float, float]] = {}
         self.combo_values: Dict[str, Tuple[Any, Any]] = {}
+        self._keys_by_label: Dict[str, List[str]] = {}
         for _, profiles in self.patch_sets:
             for profile in profiles:
                 params = profile.group.as_dict()
@@ -1825,6 +2044,10 @@ class PatchRangesGUI:
                 kmax = float(np.nanmax(profile.k))
                 if combo_key not in bounds:
                     bounds[combo_key] = (kmin, kmax)
+                    label = ", ".join(
+                        f"{name}={params[name]}" for name in (self.tof_parameter, *self.range_parameters)
+                    )
+                    self._keys_by_label.setdefault(label, []).append(combo_key)
                 else:
                     low, high = bounds[combo_key]
                     bounds[combo_key] = (min(low, kmin), max(high, kmax))
@@ -1847,11 +2070,13 @@ class PatchRangesGUI:
         )
 
     def _range_label(self) -> str:
-        return ", ".join(
-            (self.tof_parameter, self.detuning_parameter, *self.range_parameters)
-        )
+        return ", ".join((self.tof_parameter, *self.range_parameters))
 
+    @mpl.rc_context(_GUI_THEME)
     def _build_sliders_for_combo(self, combo_key: str) -> None:
+        for slider in (self.slider_min, self.slider_max):
+            if slider is not None:
+                slider.disconnect_events()
         self.slider_ax_min.clear()
         self.slider_ax_max.clear()
         if combo_key == "":
@@ -1862,46 +2087,45 @@ class PatchRangesGUI:
         if low <= 0 or high <= 0:
             raise ValueError("Patch validity ranges require strictly positive k values.")
         log_low, log_high = np.log10((low, high))
+        if log_low == log_high:
+            log_high = log_low + 0.01
 
-        self.slider_min = Slider(
+        self.slider_min = _PreviewSlider(
             self.slider_ax_min,
-            "k min",
+            r"$k_{\min}$",
             log_low,
             log_high,
             valinit=np.log10(current_low),
+            initcolor="none",
+            **_SLIDER_STYLE,
         )
-        self.slider_max = Slider(
+        self.slider_max = _PreviewSlider(
             self.slider_ax_max,
-            "k max",
+            r"$k_{\max}$",
             log_low,
             log_high,
             valinit=np.log10(current_high),
+            initcolor="none",
+            **_SLIDER_STYLE,
         )
         # The editable fields beside the sliders show the physical k values;
         # hide Slider's duplicate log-coordinate readout.
         self.slider_min.valtext.set_visible(False)
         self.slider_max.valtext.set_visible(False)
         self._update_slider_value_labels()
-        self.slider_min.on_changed(self._on_slider_change)
-        self.slider_max.on_changed(self._on_slider_change)
+        self.slider_min.connect_preview(self._on_slider_change)
+        self.slider_max.connect_preview(self._on_slider_change)
 
     def _update_slider_value_labels(self) -> None:
         """Show physical k values while the slider positions use log10(k)."""
         for slider, box in ((self.slider_min, self.k_min_box),
                             (self.slider_max, self.k_max_box)):
             if slider is not None:
-                # TextBox.set_val emits submit events, just like user input.
-                # A rounded display must never feed back into the cutoff.
-                events = box.eventson
-                box.eventson = False
-                try:
-                    box.set_val(f"{self._slider_k_value(slider):.6g}")
-                finally:
-                    box.eventson = events
+                _show_k(box, self._slider_k_value(slider))
 
     def _slider_k_value(self, slider: Slider) -> float:
         low, high = self.combo_bounds[self.selected_combo]
-        if slider.val <= slider.valmin:
+        if low == high or slider.val <= slider.valmin:
             return low
         if slider.val >= slider.valmax:
             return high
@@ -1910,24 +2134,31 @@ class PatchRangesGUI:
     def _set_k_limit_from_text(self, value_text: str, is_minimum: bool) -> None:
         if self.selected_combo == "" or self.slider_min is None or self.slider_max is None:
             return
+        slider = self.slider_min if is_minimum else self.slider_max
+        if value_text.strip() == _format_k(self._slider_k_value(slider)):
+            return
         try:
             value = float(value_text)
         except ValueError:
             value = float("nan")
+        self._set_k_limit(value, is_minimum)
+
+    def _set_k_limit(self, value: float, is_minimum: bool) -> None:
+        slider = self.slider_min if is_minimum else self.slider_max
         bound_low, bound_high = self.combo_bounds[self.selected_combo]
         other_value = self._slider_k_value(self.slider_max if is_minimum else self.slider_min)
         valid_order = value <= other_value if is_minimum else value >= other_value
         if not np.isfinite(value) or not bound_low <= value <= bound_high or not valid_order:
             self.status_text.set_text(
-                f"Enter a k value from {bound_low:.6g} to {bound_high:.6g}, without crossing the other limit."
+                f"Enter a k value within {_format_k(bound_low)}–{_format_k(bound_high)} μm⁻¹ "
+                "and keep the limits in order."
             )
             self.status_text.set_color("tab:red")
             self._update_slider_value_labels()
             self.fig.canvas.draw_idle()
             return
-        slider = self.slider_min if is_minimum else self.slider_max
-        slider.set_val(np.log10(value))
         self.status_text.set_text("")
+        slider.set_val(np.log10(value))
 
     def _on_k_min_text_submit(self, value_text: str) -> None:
         self._set_k_limit_from_text(value_text, is_minimum=True)
@@ -1952,7 +2183,7 @@ class PatchRangesGUI:
         self.fig.canvas.draw_idle()
 
     def _set_k_limit_from_box_radii(self, radii_text: str, is_minimum: bool) -> None:
-        if self.selected_combo == "":
+        if self.selected_combo == "" or self.slider_min is None or self.slider_max is None:
             return
         try:
             box_radii = float(radii_text)
@@ -1966,7 +2197,7 @@ class PatchRangesGUI:
             self.fig.canvas.draw_idle()
             return
         k_value = 0.613526 * box_radii * self.box_radius_um / tof
-        self._set_k_limit_from_text(f"{k_value:.16g}", is_minimum)
+        self._set_k_limit(k_value, is_minimum)
 
     def _on_k_min_box_radii_submit(self, radii_text: str) -> None:
         self._set_k_limit_from_box_radii(radii_text, is_minimum=True)
@@ -2006,47 +2237,19 @@ class PatchRangesGUI:
         self._build_sliders_for_combo(combo_key)
         self._refresh_plot()
 
-    @staticmethod
-    def _read_y_limits(minimum: TextBox, maximum: TextBox, log_scale: bool) -> Optional[Tuple[float, float]]:
-        values = (minimum.text.strip().lower(), maximum.text.strip().lower())
-        if values in (("", ""), ("auto", "auto")):
-            return None
-        if "" in values or "auto" in values:
-            raise ValueError("Enter both limits, or use 'auto' for both.")
-        try:
-            low, high = (float(value) for value in values)
-        except ValueError as exc:
-            raise ValueError("Axis limits must be numeric.") from exc
-        if not np.isfinite(low) or not np.isfinite(high) or low >= high:
-            raise ValueError("Axis limits must be finite, with minimum less than maximum.")
-        if log_scale and low <= 0:
-            raise ValueError("The log-scale n_k plot requires a positive y minimum.")
-        return low, high
-
     def _apply_y_limits(self, _: Any) -> None:
         try:
-            self.nk_y_limits = self._read_y_limits(self.nk_y_min_box, self.nk_y_max_box, log_scale=True)
-            self.k2nk_y_limits = self._read_y_limits(self.k2nk_y_min_box, self.k2nk_y_max_box, log_scale=False)
+            nk_limits = _read_plot_limits(self.nk_y_min_box, self.nk_y_max_box, "n(k)", positive=True)
+            k2nk_limits = _read_plot_limits(self.k2nk_y_min_box, self.k2nk_y_max_box, "k²n(k)", positive=False)
         except ValueError as exc:
             self.status_text.set_text(f"Could not apply y limits: {exc}")
             self.status_text.set_color("tab:red")
             self.fig.canvas.draw_idle()
             return
+        self.nk_y_limits, self.k2nk_y_limits = nk_limits, k2nk_limits
         self.status_text.set_text("Applied y limits." if self.nk_y_limits or self.k2nk_y_limits else "Using automatic y limits.")
         self.status_text.set_color("tab:green")
         self._refresh_plot()
-
-    def _clear_auto_y_limit_field(self, event: Any) -> None:
-        """Let users type over the automatic placeholder without deleting it."""
-        for box in (
-            self.nk_y_min_box,
-            self.nk_y_max_box,
-            self.k2nk_y_min_box,
-            self.k2nk_y_max_box,
-        ):
-            if event.inaxes is box.ax and box.text.strip().lower() == "auto":
-                box.set_val("")
-                return
 
     def _reset_y_limits(self, _: Any) -> None:
         self.nk_y_limits = None
@@ -2155,25 +2358,30 @@ class PatchRangesGUI:
         nk_values: Sequence[np.ndarray],
         k2nk_values: Sequence[np.ndarray],
     ) -> None:
-        nk_limits = self.nk_y_limits or self._auto_log_y_limits(nk_values)
-        k2nk_limits = self.k2nk_y_limits or self._auto_linear_y_limits(k2nk_values)
+        nk_limits = _resolve_plot_limits(self.ax.yaxis, self.nk_y_limits, self._auto_log_y_limits(nk_values))
+        k2nk_limits = _resolve_plot_limits(
+            self.ax_k2nk.yaxis, self.k2nk_y_limits, self._auto_linear_y_limits(k2nk_values),
+        )
         if nk_limits is not None:
             self.ax.set_ylim(nk_limits)
         if k2nk_limits is not None:
             self.ax_k2nk.set_ylim(k2nk_limits)
 
+    @mpl.rc_context(_GUI_THEME)
     def _refresh_plot(self) -> None:
         if self.shared_legend is not None:
             self.shared_legend.remove()
             self.shared_legend = None
         self.ax.clear()
         self.ax_k2nk.clear()
+        _style_plot(self.ax)
+        _style_plot(self.ax_k2nk)
         self.ax.set_xscale("log")
         self.ax.set_yscale("log")
-        self.ax.set_xlabel("k")
-        self.ax.set_ylabel("nk (rescaled)")
-        self.ax_k2nk.set_xlabel("k")
-        self.ax_k2nk.set_ylabel(r"$k^2 n_k$ (rescaled)")
+        self.ax.set_xlabel(_K_LABEL)
+        self.ax.set_ylabel(_NK_LABEL)
+        self.ax_k2nk.set_xlabel(_K_LABEL)
+        self.ax_k2nk.set_ylabel(_K2NK_LABEL)
 
         if not self.patch_sets:
             self.patch_set_title.set_text("No data for patching")
@@ -2191,7 +2399,8 @@ class PatchRangesGUI:
         )
         nk_values: List[np.ndarray] = []
         k2nk_values: List[np.ndarray] = []
-        excluded_legend_labels: set[str] = set()
+        legend_by_tof = {}
+        included_tofs = set()
         for profile in ordered_profiles:
             params = profile.group.as_dict()
             combo_key = self._combo_key(params)
@@ -2201,16 +2410,16 @@ class PatchRangesGUI:
             in_valid_range = _in_k_range(profile.k, low, high)
             if np.any(in_valid_range):
                 included_in_final = profile.included_in_final
-                label = combo_key
-                if not included_in_final:
-                    excluded_legend_labels.add(label)
+                tof = params[self.tof_parameter]
+                if included_in_final:
+                    included_tofs.add(tof)
                 k_values = profile.k[in_valid_range]
                 nk_values_for_profile = profile.nk[in_valid_range]
                 errors = np.abs(profile.stderr[in_valid_range])
                 k2nk_values_for_profile = k_values ** 2 * nk_values_for_profile
                 nk_values.append(nk_values_for_profile)
                 k2nk_values.append(k2nk_values_for_profile)
-                self.ax.errorbar(
+                handle = self.ax.errorbar(
                     k_values,
                     nk_values_for_profile,
                     yerr=errors,
@@ -2218,11 +2427,11 @@ class PatchRangesGUI:
                     linewidth=linewidth,
                     elinewidth=max(0.6, linewidth * 0.5),
                     capsize=2,
-                    label=label,
                     color=self.combo_colors[combo_key],
                     zorder=zorder,
                     alpha=1.0 if included_in_final else 0.35,
                 )
+                legend_by_tof.setdefault(tof, []).append(handle)
                 self.ax_k2nk.errorbar(
                     k_values,
                     k2nk_values_for_profile,
@@ -2231,7 +2440,6 @@ class PatchRangesGUI:
                     linewidth=linewidth,
                     elinewidth=max(0.6, linewidth * 0.5),
                     capsize=2,
-                    label=label,
                     color=self.combo_colors[combo_key],
                     zorder=zorder,
                     alpha=1.0 if included_in_final else 0.35,
@@ -2243,20 +2451,19 @@ class PatchRangesGUI:
             title += f" | {other_text}"
         self.patch_set_title.set_text(title)
         self._apply_y_axis_limits(nk_values, k2nk_values)
-        handles, labels = self.ax.get_legend_handles_labels()
-        if handles:
+        if legend_by_tof:
+            tofs = sorted(legend_by_tof, key=self._sortable_value, reverse=True)
             self.shared_legend = self.fig.legend(
-                handles,
-                labels,
+                [tuple(legend_by_tof[tof]) for tof in tofs],
+                [f"{self.tof_parameter}={tof}" for tof in tofs],
                 loc="center left",
                 bbox_to_anchor=(0.89, 0.56),
-                fontsize=8,
-                title=self._range_label(),
-                title_fontsize=8,
+                fontsize=9,
+                handler_map={tuple: HandlerTuple(ndivide=None)},
             )
-            for text in self.shared_legend.get_texts():
-                if text.get_text() in excluded_legend_labels:
-                    text.set_color("tab:red")
+            for tof, label in zip(tofs, self.shared_legend.get_texts()):
+                if tof not in included_tofs:
+                    label.set_color("tab:red")
         self.fig.canvas.draw_idle()
 
     def _prev_set(self, _: Any) -> None:
@@ -2285,12 +2492,7 @@ class PatchRangesGUI:
         self.save()
         plt.close(self.fig)
 
-    def _exit_without_saving(self, _: Any) -> None:
-        self.save_on_close = False
-        plt.close(self.fig)
-
     def _stop_pipeline(self, _: Any) -> None:
-        self.save_on_close = False
         self.stop_pipeline = True
         plt.close(self.fig)
 
@@ -2298,8 +2500,7 @@ class PatchRangesGUI:
         plt.show()
         if self.stop_pipeline:
             raise SystemExit("Pipeline stopped by user.")
-        if self.save_on_close:
-            self.save()
+        self.save()
         return dict(self.validity_ranges)
 
 
@@ -2466,6 +2667,8 @@ def _patch_profiles(
 
 
 class MomentumDistributionPipeline:
+    _show_processing_progress = False
+
     def __init__(
         self,
         data_directory: Optional[str] = None,
@@ -2557,6 +2760,10 @@ class MomentumDistributionPipeline:
         self.blanks_json = blanks_json
         self.detuning_rescale_factors_json = detuning_rescale_factors_json
         self.patch_validity_ranges_json = patch_validity_ranges_json
+        self._show_processing_progress = any(
+            path is None
+            for path in (blanks_json, detuning_rescale_factors_json, patch_validity_ranges_json)
+        )
         self.detuning_scale_factors: Optional[Dict[str, float]] = None
         self.detuning_selections = {}
 
@@ -2702,6 +2909,14 @@ class MomentumDistributionPipeline:
         return self.blanks
 
     def compute_averaged_momentum_distributions(self) -> List[AveragedProfile]:
+        return _run_with_progress(
+            "Preparing averaged profiles",
+            self._compute_averaged_profiles,
+            enabled=self._show_processing_progress,
+        )
+
+    def _compute_averaged_profiles(self, report: _Progress) -> List[AveragedProfile]:
+        report("Averaging shot metadata", 0, 0)
         self.write_averaged_ds()
         averaged_dir = self.output_directory / "averaged_profiles"
         averaged_dir.mkdir(parents=True, exist_ok=True)
@@ -2709,7 +2924,7 @@ class MomentumDistributionPipeline:
         averaged_profiles: List[AveragedProfile] = []
 
         blank_set = set(self.blanks)
-        for group in self.groups:
+        for group in _progress_items(self.groups, report, "Averaging momentum profiles by group"):
             valid_runs = [inum for inum in group.run_numbers if inum not in blank_set]
             if not valid_runs:
                 continue
@@ -2829,9 +3044,18 @@ class MomentumDistributionPipeline:
         else:
             detuning_scale_factors = self.detuning_scale_factors
 
+        return _run_with_progress(
+            "Preparing rescaled profiles",
+            lambda report: self._rescale_profiles(detuning_scale_factors, report),
+            enabled=self._show_processing_progress,
+        )
+
+    def _rescale_profiles(
+        self, detuning_scale_factors: Dict[Any, float], report: _Progress,
+    ) -> List[AveragedProfile]:
         self.detuning_scale_factors = dict(detuning_scale_factors)
         rescaled_profiles: List[AveragedProfile] = []
-        for profile in self.averaged_profiles:
+        for profile in _progress_items(self.averaged_profiles, report, "Applying detuning scale factors"):
             detuning_value = profile.group.as_dict().get(self.detuning_parameter)
             factor = float(
                 detuning_scale_factors.get(
@@ -2860,7 +3084,7 @@ class MomentumDistributionPipeline:
         self.detuning_selections = selections
         self.rescaled_profiles = _combine_largest_tof(
             rescaled_profiles, selections, self.tof_parameter,
-            self.detuning_parameter, self.non_detuned_value)
+            self.detuning_parameter, self.non_detuned_value, report=report)
         return self.rescaled_profiles
 
     def select_patch_validity_ranges(self) -> Dict[str, Tuple[float, float]]:
@@ -2930,6 +3154,13 @@ class MomentumDistributionPipeline:
         if not self.patch_ranges:
             raise ValueError("Patch validity ranges not set. Run select_patch_validity_ranges() first.")
 
+        return _run_with_progress(
+            "Writing final profiles",
+            self._write_final_profiles,
+            enabled=self._show_processing_progress,
+        )
+
+    def _write_final_profiles(self, report: _Progress) -> Path:
         final_dir = self.output_directory / "final_profiles"
         final_dir.mkdir(parents=True, exist_ok=True)
         patch_sets = _group_for_patching(
@@ -2939,7 +3170,7 @@ class MomentumDistributionPipeline:
         )
         manifest = []
 
-        for other_params, profiles in patch_sets:
+        for other_params, profiles in _progress_items(patch_sets, report, "Patching momentum profiles by set"):
             final_profiles = [profile for profile in profiles if profile.included_in_final]
             if not final_profiles:
                 continue
@@ -2962,6 +3193,7 @@ class MomentumDistributionPipeline:
             )
 
         (final_dir / "manifest.json").write_text(json.dumps(manifest, indent=2))
+        report("Exporting lowest-momentum occupations", 0, 0)
         self.write_n0s()
         return final_dir
 
